@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "M26 Lut Review",
+  "version": "0.1.0",
+  "identifier": "com.m26lutreview.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "M26 Lut Review",
+        "width": 1440,
+        "height": 880,
+        "minWidth": 1100,
+        "minHeight": 680,
+        "resizable": true,
+        "backgroundColor": "#0e0f12"
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": {
+          "allow": ["**/*"],
+          "requireLiteralLeadingDot": false
+        }
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhEREMyNUFFN0UzOTc0MkIKUldRcmREbCtyaVhjalRMQlF4L2wyd2ludVc4UkdsYWpwS0RVTU1LeTREOEZpc2MrYk41MURWTjQK",
+      "endpoints": [
+        "https://github.com/Nhatmin2215/M26-Lut-Review/releases/latest/download/latest.json"
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "externalBin": ["binaries/ffmpeg"],
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

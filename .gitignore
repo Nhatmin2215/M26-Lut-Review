@@ -1,0 +1,8 @@
+node_modules
+dist
+dist-ssr
+*.local
+/src-tauri/target
+/src-tauri/gen
+/src-tauri/binaries/*.exe
+.DS_Store

@@ -349,21 +349,34 @@ export const App: React.FC = () => {
     setIsGeneratingThumbs(true);
 
     try {
-      const batchSize = 3;
+      const batchSize = 5;
       while (pendingThumbQueueRef.current.length > 0) {
         if (thumbJobIdRef.current !== jobId) return;
 
         const slice = pendingThumbQueueRef.current.splice(0, batchSize);
         const batchUpdates: Record<string, string> = {};
 
-        for (const item of slice) {
+        // Parse .cube LUTs in parallel across Rust's worker threadpool
+        const loadedResults = await Promise.allSettled(
+          slice.map(async (item) => ({
+            item,
+            parsed: await loadCubeLut(item.path),
+          }))
+        );
+
+        if (thumbJobIdRef.current !== jobId) return;
+
+        for (const result of loadedResults) {
           if (thumbJobIdRef.current !== jobId) return;
-          try {
-            const parsed = await loadCubeLut(item.path);
-            if (thumbJobIdRef.current !== jobId) return;
-            batchUpdates[item.path] = thumbGen.renderThumbnail(parsed, 1.0);
-          } catch (err) {
-            console.warn(`Skipping invalid .cube thumbnail (${item.name}):`, err);
+          if (result.status === "fulfilled") {
+            const { item, parsed } = result.value;
+            try {
+              batchUpdates[item.path] = thumbGen.renderThumbnail(parsed, 1.0);
+            } catch (err) {
+              console.warn(`Skipping failed thumbnail render (${item.name}):`, err);
+            }
+          } else {
+            console.warn("Skipping invalid .cube thumbnail:", result.reason);
           }
         }
 
@@ -372,7 +385,7 @@ export const App: React.FC = () => {
           setThumbnails((prev) => ({ ...prev, ...batchUpdates }));
         }
 
-        // Yield to browser animation frame so video playback never drops a frame
+        // Yield briefly so video playback never drops a frame
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       }
     } finally {
@@ -396,9 +409,12 @@ export const App: React.FC = () => {
       isProcessingThumbQueueRef.current = false;
       setIsGeneratingThumbs(false);
 
-      const thumbGen = thumbGenRef.current;
+      const video = videoRef.current;
+      const thumbGen =
+        captureCurrentVideo && video && video.readyState >= 2 && video.videoWidth > 0
+          ? ensureThumbGenerator()
+          : thumbGenRef.current;
       if (thumbGen) {
-        const video = videoRef.current;
         if (captureCurrentVideo && video && video.readyState >= 2 && video.videoWidth > 0) {
           thumbGen.captureVideoFrame(video);
         } else if (!video || video.readyState < 2) {
@@ -411,7 +427,7 @@ export const App: React.FC = () => {
       setThumbnails({});
       setThumbEpoch((epoch) => epoch + 1);
     },
-    []
+    [ensureThumbGenerator]
   );
 
   // Enqueue only visible LUTs requested by RightLutSidebar's IntersectionObserver
@@ -757,10 +773,30 @@ export const App: React.FC = () => {
   const handleVideoLoadedData = useCallback(() => {
     setVideoError(null);
     refreshVideoFrame();
-    // Only refresh thumbnails when a newly loaded video/proxy delivers its first frame
+    // Wait for the first truly decoded/presented video frame before capturing LUT thumbnails
     if (needsVideoFrameCaptureRef.current && colorLuts.length > 0) {
       needsVideoFrameCaptureRef.current = false;
-      resetThumbnailsForRefresh(delogLutParsed, pipelineOrder, true);
+      const video = videoRef.current;
+      if (!video) return;
+
+      let captured = false;
+      const triggerCapture = () => {
+        if (captured || videoRef.current !== video) return;
+        captured = true;
+        refreshVideoFrame();
+        resetThumbnailsForRefresh(delogLutParsed, pipelineOrder, true);
+      };
+
+      const vWithCallback = video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      };
+      if (typeof vWithCallback.requestVideoFrameCallback === "function") {
+        vWithCallback.requestVideoFrameCallback(() => {
+          triggerCapture();
+        });
+      }
+      // Fallback timer in case the clip is paused or WebView doesn't fire rVFC immediately
+      window.setTimeout(triggerCapture, 220);
     }
   }, [
     refreshVideoFrame,

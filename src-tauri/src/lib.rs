@@ -692,7 +692,7 @@ fn extract_os_video_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
         }
     }
 
-    let win_path = path.to_string_lossy().replace('/', "\\");
+    let win_path = normalize_windows_shell_path(path);
     let wide: Vec<u16> = std::ffi::OsStr::new(&win_path)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -816,6 +816,57 @@ fn extract_os_video_thumbnail(_path: &Path) -> Result<Vec<u8>, String> {
     Err("Native OS video thumbnail extraction is not supported on this platform.".to_string())
 }
 
+fn run_ffmpeg_thumb_extract(
+    ffmpeg_bin: &str,
+    path_str: &str,
+    seek_sec: &str,
+) -> Result<Vec<u8>, String> {
+    let args = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        seek_sec,
+        "-i",
+        path_str,
+        "-an",
+        "-sn",
+        "-dn",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=180:-2",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-q:v",
+        "7",
+        "pipe:1",
+    ];
+
+    let output = build_ffmpeg_command(ffmpeg_bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to execute ffmpeg thumbnailer: {}", e))?;
+
+    if output.status.success() && !output.stdout.is_empty() {
+        Ok(output.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("FFmpeg thumbnail failed: {}", stderr.trim()))
+    }
+}
+
+fn extract_ffmpeg_video_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+    let ffmpeg_bin =
+        resolve_ffmpeg_binary().ok_or_else(|| "FFmpeg binary not found.".to_string())?;
+    let path_str = path.to_string_lossy().into_owned();
+    // Try fast-seeking to 0.5s first (skips common black intro frame); fall back to 0s for short clips
+    run_ffmpeg_thumb_extract(&ffmpeg_bin, &path_str, "0.5")
+        .or_else(|_| run_ffmpeg_thumb_extract(&ffmpeg_bin, &path_str, "0"))
+}
+
 #[tauri::command]
 async fn get_video_thumbnail(file_path: String) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -823,7 +874,8 @@ async fn get_video_thumbnail(file_path: String) -> Result<tauri::ipc::Response, 
         if !path.exists() || !path.is_file() {
             return Err(format!("Video file not found: {}", file_path));
         }
-        let bytes = extract_os_video_thumbnail(&path)?;
+        let bytes = extract_os_video_thumbnail(&path)
+            .or_else(|_| extract_ffmpeg_video_thumbnail(&path))?;
         Ok(tauri::ipc::Response::new(bytes))
     })
     .await

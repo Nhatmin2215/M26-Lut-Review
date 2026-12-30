@@ -350,7 +350,7 @@ export const CenterStage: React.FC<CenterStageProps> = ({
               );
             }
           }}
-          className="pointer-events-none fixed -left-[9999px] h-px w-px opacity-0"
+          className="pointer-events-none absolute left-0 top-0 h-2 w-2 opacity-[0.001]"
         />
 
         <canvas

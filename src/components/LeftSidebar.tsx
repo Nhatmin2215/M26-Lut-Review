@@ -8,6 +8,7 @@ type VideoViewMode = "list" | "grid";
 
 const VIDEO_VIEW_MODE_KEY = "lutStudio.videoViewMode";
 const MAX_VIDEO_THUMB_CACHE = 80;
+const MAX_VIDEO_THUMB_WORKERS = 3;
 
 function detectImageMime(bytes: Uint8Array): string {
   if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
@@ -46,7 +47,7 @@ function captureVideoFrameFallback(filePath: string): Promise<string | null> {
       resolve(result);
     };
 
-    const timer = window.setTimeout(() => finish(null), 3000);
+    const timer = window.setTimeout(() => finish(null), 1500);
 
     const drawFrame = () => {
       if (video.videoWidth === 0 || video.videoHeight === 0) {
@@ -153,10 +154,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   const videoScrollRef = useRef<HTMLDivElement>(null);
   const videoItemNodesRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const visibleVideoPathsRef = useRef<Set<string>>(new Set());
   const thumbUrlCacheRef = useRef<Map<string, string>>(new Map());
   const thumbRequestedRef = useRef<Set<string>>(new Set());
   const thumbQueueRef = useRef<string[]>([]);
-  const isDrainingQueueRef = useRef<boolean>(false);
+  const activeWorkersRef = useRef<number>(0);
   const thumbJobEpochRef = useRef<number>(0);
 
   const handleChangeViewMode = useCallback((mode: VideoViewMode) => {
@@ -180,7 +182,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     thumbJobEpochRef.current += 1;
     thumbQueueRef.current = [];
     thumbRequestedRef.current.clear();
-    isDrainingQueueRef.current = false;
+    visibleVideoPathsRef.current.clear();
+    activeWorkersRef.current = 0;
     revokeAllThumbUrls();
     setVideoThumbs({});
   }, [videoFolder, revokeAllThumbUrls]);
@@ -220,57 +223,81 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     });
   }, []);
 
-  const drainVideoThumbQueue = useCallback(async () => {
-    if (isDrainingQueueRef.current) return;
-    isDrainingQueueRef.current = true;
+  const popNextVisibleVideoPath = useCallback((): string | undefined => {
+    const queue = thumbQueueRef.current;
+    const visible = visibleVideoPathsRef.current;
+
+    // Pick the first item that is still visible in the viewport; drop scrolled-away items
+    while (queue.length > 0) {
+      const candidate = queue.shift();
+      if (!candidate) return undefined;
+      if (visible.has(candidate)) {
+        return candidate;
+      }
+      // Scrolled out of view before processing — allow re-queuing if user scrolls back
+      thumbRequestedRef.current.delete(candidate);
+    }
+    return undefined;
+  }, []);
+
+  const drainVideoThumbQueue = useCallback(() => {
     const epoch = thumbJobEpochRef.current;
 
-    try {
-      while (thumbQueueRef.current.length > 0) {
-        if (thumbJobEpochRef.current !== epoch) return;
-        const filePath = thumbQueueRef.current.shift();
-        if (!filePath) continue;
+    const spawnWorker = async () => {
+      activeWorkersRef.current += 1;
+      try {
+        while (thumbJobEpochRef.current === epoch) {
+          const filePath = popNextVisibleVideoPath();
+          if (!filePath) break;
 
-        let thumbUrl: string | null = null;
-        try {
-          // 1. Primary: Read pre-cached / native OS file thumbnail from Rust (fast, low CPU/RAM)
-          const rawBuf = await getVideoThumbnail(filePath);
-          if (thumbJobEpochRef.current !== epoch) return;
-          const bytes = new Uint8Array(rawBuf);
-          if (bytes.byteLength > 0) {
-            const blob = new Blob([bytes], { type: detectImageMime(bytes) });
-            thumbUrl = URL.createObjectURL(blob);
+          let thumbUrl: string | null = null;
+          try {
+            // 1. Primary: Rust OS shell thumbnail -> bundled FFmpeg fast-seek JPEG fallback
+            const rawBuf = await getVideoThumbnail(filePath);
+            if (thumbJobEpochRef.current !== epoch) return;
+            const bytes = new Uint8Array(rawBuf);
+            if (bytes.byteLength > 0) {
+              const blob = new Blob([bytes], { type: detectImageMime(bytes) });
+              thumbUrl = URL.createObjectURL(blob);
+            }
+          } catch {
+            // 2. Last-resort fallback: Offscreen <video> frame capture
+            if (thumbJobEpochRef.current !== epoch) return;
+            thumbUrl = await captureVideoFrameFallback(filePath);
           }
-        } catch {
-          // 2. Fallback: Lightweight single-frame capture via offscreen <video>
-          if (thumbJobEpochRef.current !== epoch) return;
-          thumbUrl = await captureVideoFrameFallback(filePath);
-        }
 
-        if (thumbJobEpochRef.current !== epoch) {
-          if (thumbUrl) URL.revokeObjectURL(thumbUrl);
-          return;
-        }
+          if (thumbJobEpochRef.current !== epoch) {
+            if (thumbUrl) URL.revokeObjectURL(thumbUrl);
+            return;
+          }
 
-        if (thumbUrl) {
-          storeBoundedThumbUrl(filePath, thumbUrl);
-        } else {
-          setVideoThumbs((prev) => ({ ...prev, [filePath]: "failed" }));
+          if (thumbUrl) {
+            storeBoundedThumbUrl(filePath, thumbUrl);
+          } else {
+            setVideoThumbs((prev) => ({ ...prev, [filePath]: "failed" }));
+          }
         }
-
-        // Yield between items to keep UI 60fps responsive
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      } finally {
+        if (thumbJobEpochRef.current === epoch) {
+          activeWorkersRef.current = Math.max(0, activeWorkersRef.current - 1);
+        }
       }
-    } finally {
-      if (thumbJobEpochRef.current === epoch) {
-        isDrainingQueueRef.current = false;
-      }
+    };
+
+    while (
+      activeWorkersRef.current < MAX_VIDEO_THUMB_WORKERS &&
+      thumbQueueRef.current.length > 0
+    ) {
+      void spawnWorker();
     }
-  }, [storeBoundedThumbUrl]);
+  }, [popNextVisibleVideoPath, storeBoundedThumbUrl]);
 
   // Lazy-load video thumbnails ONLY when in Grid mode and card is within viewport
   useEffect(() => {
-    if (videoViewMode !== "grid" || videos.length === 0) return;
+    if (videoViewMode !== "grid" || videos.length === 0) {
+      visibleVideoPathsRef.current.clear();
+      return;
+    }
     const root = videoScrollRef.current;
     if (!root) return;
 
@@ -278,24 +305,31 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       (entries) => {
         let added = false;
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const path = (entry.target as HTMLElement).dataset.videoPath;
-          if (!path || thumbRequestedRef.current.has(path)) continue;
-          thumbRequestedRef.current.add(path);
-          thumbQueueRef.current.push(path);
-          added = true;
+          if (!path) continue;
+          if (entry.isIntersecting) {
+            visibleVideoPathsRef.current.add(path);
+            if (!thumbRequestedRef.current.has(path)) {
+              thumbRequestedRef.current.add(path);
+              thumbQueueRef.current.push(path);
+              added = true;
+            }
+          } else {
+            visibleVideoPathsRef.current.delete(path);
+          }
         }
         if (added) {
-          void drainVideoThumbQueue();
+          drainVideoThumbQueue();
         }
       },
       {
         root,
-        rootMargin: "100px 0px",
+        rootMargin: "120px 0px",
         threshold: 0.01,
       }
     );
 
+    visibleVideoPathsRef.current.clear();
     for (const vid of videos) {
       const node = videoItemNodesRef.current.get(vid.path);
       if (node) observer.observe(node);

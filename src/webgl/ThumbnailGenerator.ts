@@ -15,6 +15,8 @@ export class ThumbnailGenerator {
   private frameBufferCanvas: HTMLCanvasElement;
   private frameCtx: CanvasRenderingContext2D;
   private currentDelogPath: string | null = null;
+  private renderWidth = THUMB_WIDTH;
+  private renderHeight = THUMB_HEIGHT;
 
   constructor() {
     this.canvas = document.createElement("canvas");
@@ -38,6 +40,9 @@ export class ThumbnailGenerator {
     const ctx = this.frameCtx;
     const w = THUMB_WIDTH;
     const h = THUMB_HEIGHT;
+
+    this.renderWidth = THUMB_WIDTH;
+    this.renderHeight = THUMB_HEIGHT;
 
     // Smooth sky-to-warm skin-tone gradient top half
     const grad = ctx.createLinearGradient(0, 0, w, h * 0.65);
@@ -66,35 +71,29 @@ export class ThumbnailGenerator {
     this.renderer.updateSourceFrame(this.frameBufferCanvas);
   }
 
-  /** Captures the current HTMLVideoElement frame scaled to 160x90 (letterboxed cleanly) */
+  /**
+   * Uploads the current HTMLVideoElement frame directly to the GPU WebGL2 texture
+   * (bypassing 2D canvas drawImage which can return black frames on WebView2 DXVA).
+   */
   public captureVideoFrame(video: HTMLVideoElement): boolean {
     if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
       return false;
     }
 
-    const ctx = this.frameCtx;
-    ctx.fillStyle = "#0a0b0d";
-    ctx.fillRect(0, 0, THUMB_WIDTH, THUMB_HEIGHT);
-
-    const srcAspect = video.videoWidth / video.videoHeight;
-    const dstAspect = THUMB_WIDTH / THUMB_HEIGHT;
-
-    let drawW = THUMB_WIDTH;
-    let drawH = THUMB_HEIGHT;
-    let offsetX = 0;
-    let offsetY = 0;
-
-    if (srcAspect > dstAspect) {
-      drawH = THUMB_WIDTH / srcAspect;
-      offsetY = (THUMB_HEIGHT - drawH) * 0.5;
-    } else {
-      drawW = THUMB_HEIGHT * srcAspect;
-      offsetX = (THUMB_WIDTH - drawW) * 0.5;
+    try {
+      const aspect = video.videoWidth / video.videoHeight;
+      if (aspect >= 1) {
+        this.renderWidth = THUMB_WIDTH;
+        this.renderHeight = Math.max(48, Math.min(THUMB_WIDTH, Math.round(THUMB_WIDTH / aspect)));
+      } else {
+        this.renderHeight = THUMB_HEIGHT;
+        this.renderWidth = Math.max(48, Math.min(THUMB_WIDTH, Math.round(THUMB_HEIGHT * aspect)));
+      }
+      this.renderer.updateSourceFrame(video);
+      return true;
+    } catch {
+      return false;
     }
-
-    ctx.drawImage(video, offsetX, offsetY, drawW, drawH);
-    this.renderer.updateSourceFrame(this.frameBufferCanvas);
-    return true;
   }
 
   public setDelogLut(delogLut: ParsedCubeLut | null): void {
@@ -112,8 +111,8 @@ export class ThumbnailGenerator {
   public renderThumbnail(creativeLut: ParsedCubeLut, intensity = 1.0): string {
     this.renderer.setCreativeLut(creativeLut);
     this.renderer.setCreativeIntensity(intensity);
-    this.renderer.render(THUMB_WIDTH, THUMB_HEIGHT);
-    return this.canvas.toDataURL("image/jpeg", 0.82);
+    this.renderer.render(this.renderWidth, this.renderHeight);
+    return this.canvas.toDataURL("image/jpeg", 0.72);
   }
 
   public dispose(): void {
